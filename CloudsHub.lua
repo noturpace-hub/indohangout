@@ -46,22 +46,15 @@ local S = {
     mode = "Full",            -- "Full" (auto cast + steer) | "Assist" (steer saja)
     steerEnabled = true,
     autoEquip = true,
-    postMinigameDelay = 1.5,  -- jeda cast setelah minigame (detik), V1 default
-    biteTimeout = 60,         -- maks tunggu gigitan sebelum throw ulang (adaptif)
-    fishMode = "V1",          -- "V1" | "V2" | "V3"
-    steerDeadband = 0.02,
+    postMinigameDelay = 1.1,  -- jeda throw setelah minigame (detik), V2 default
+    biteTimeout = 60,         -- maks tunggu gigitan sebelum throw ulang (adaptif otomatis)
+    fishMode = "V2",          -- "V1" | "V2" (V2 = tercepat)
+    steerDeadband = 0.006,
     -- hasil sesi
     catches = 0,
     misses = 0,
     lastFish = "-",
     lastCycle = 0,
-    -- kalibrasi rod
-    calibrating = false,
-    calibDone = false,
-    calibBiteAvg = nil,
-    calibMgAvg = nil,
-    calibBite = {},
-    calibMg = {},
     -- mining
     autoMine = false,
     mineMode = "fast",        -- "normal" (Good) | "fast" (Perfect)
@@ -84,6 +77,7 @@ local S = {
     _throwDeadline = 0,
     _nextSoftAt = 0,
     _biteAvg = nil,
+    _biteSamples = 0,
     _nextThrowAt = 0,
     _mgStart = 0,
     _bagAtStart = 0,
@@ -226,13 +220,14 @@ local function ensureRodEquipped()
 end
 
 -- ===== 3. Mode mancing ======================================================
--- Indo Hangout tidak punya modul Config seperti Solova; keuntungan mode
--- di sini datang dari delay yang benar-benar longgar + steer yang rapat.
--- V3 hanya aktif penuh setelah kalibrasi rod lulus (S.calibDone).
+-- Indo Hangout tidak punya modul Config seperti Solova. Kecepatan didapat dari:
+--   - jeda pasca-minigame minimal yang masih diterima server (~1,1s)
+--   - steer prediktif + deadband rapat (bar hampir selalu dalam zona)
+--   - waktu gigitan dipelajari otomatis dari siklus berhasil (tanpa kalibrasi)
+-- V2 adalah mode tercepat; V1 hanya cadangan bila ingin perilaku lebih santai.
 local FISH_MODES = {
-    { id = "V1", label = "V1 Normal",      desc = "Nilai asli game. Paling aman." },
-    { id = "V2", label = "V2 Fast Safe",   desc = "Rethrow cepat + jeda pasca-minigame pendek. Aman." },
-    { id = "V3", label = "V3 Fast Adaptif", desc = "V2 + steer rapat prediktif. Perlu kalibrasi rod." },
+    { id = "V1", label = "V1 Normal", desc = "Steer santai, jeda lebih panjang. Cadangan." },
+    { id = "V2", label = "V2 Fast",   desc = "Tercepat: steer prediktif rapat + jeda minimal + retry adaptif." },
 }
 
 local function applyFishMode(id)
@@ -240,11 +235,9 @@ local function applyFishMode(id)
     if id == "V1" then
         S.postMinigameDelay = 1.5
         S.steerDeadband = 0.02
-    elseif id == "V2" then
-        S.postMinigameDelay = 1.2
-        S.steerDeadband = 0.02
-    elseif id == "V3" then
-        S.postMinigameDelay = 1.2
+    else
+        S.fishMode = "V2"
+        S.postMinigameDelay = 1.1
         S.steerDeadband = 0.006
     end
     return true
@@ -438,51 +431,16 @@ addConn(RunService.Heartbeat:Connect(function()
     S._whiteT = now
 
     local d = centerOf(red) - wc
-    if S.fishMode == "V3" then
+    if S.fishMode == "V2" then
         d = d - S._whiteVel * 0.12  -- antisipasi inertia bar (prediktif)
     end
-    local dead = tonumber(S.steerDeadband) or 0.02
+    local dead = tonumber(S.steerDeadband) or 0.006
     if d > dead then
         setHold(true)
     elseif d < -dead then
         setHold(false)
     end
 end))
-
--- ===== 8. Kalibrasi rod =====================================================
-local function finishCalibration()
-    local function avg(t)
-        if #t == 0 then return nil end
-        local s = 0
-        for _, v in ipairs(t) do s = s + v end
-        return s / #t
-    end
-    local biteAvg, mgAvg = avg(S.calibBite), avg(S.calibMg)
-    S.calibrating = false
-    if biteAvg then
-        S.biteTimeout = math.clamp(biteAvg * 2.2, 30, 120)
-    end
-    S.calibDone = true
-    S.calibBiteAvg = biteAvg
-    S.calibMgAvg = mgAvg
-    setStatus(string.format(
-        "Kalibrasi selesai (%s): tunggu gigitan ~%.1fs, minigame ~%.1fs, timeout %.0fs",
-        tostring(S._rodName), biteAvg or -1, mgAvg or -1, S.biteTimeout))
-    print(string.format("[IndoHub] kalibrasi rod=%s bite=%.2f mg=%.2f timeout=%.1f",
-        tostring(S._rodName), biteAvg or -1, mgAvg or -1, S.biteTimeout))
-end
-S.finishCalibration = finishCalibration
-
-local function startCalibration()
-    S.calibBite = {}
-    S.calibMg = {}
-    S.calibrating = true
-    S.calibDone = false
-    S.running = true
-    setStatus("Kalibrasi rod: menjalankan siklus nilai asli ...")
-    print("[IndoHub] kalibrasi mulai (3 siklus)")
-end
-S.startCalibration = startCalibration
 
 -- ===== 9. Loop utama mancing (state machine) ================================
 local function fishingStep()
@@ -493,13 +451,13 @@ local function fishingStep()
         return 1
     end
 
-    -- deteksi ganti rod -> kalibrasi tidak berlaku lagi
+    -- ganti rod -> reset estimasi gigitan (belajar ulang otomatis, tanpa kalibrasi)
     local eqName = equippedRodName()
     if eqName and S._rodName and eqName ~= S._rodName then
-        S.calibDone = false
-        S.calibrating = false
+        S._biteAvg = nil
+        S._biteSamples = 0
         S.biteTimeout = 60
-        setStatus("Rod berubah (" .. eqName .. ") — kalibrasi ulang sebelum V3")
+        print("[IndoHub] rod berubah ke " .. eqName .. ", estimasi gigitan direset")
     end
     if eqName then S._rodName = eqName end
 
@@ -515,30 +473,22 @@ local function fishingStep()
             S._softCount = 0
             if S._throwAt > 0 then
                 local bite = now - S._throwAt
+                S._biteSamples = (S._biteSamples or 0) + 1
                 S._biteAvg = S._biteAvg and (S._biteAvg * 0.7 + bite * 0.3) or bite
-                if S.calibrating then
-                    table.insert(S.calibBite, bite)
-                end
+                S.biteTimeout = math.clamp((S._biteAvg or 20) * 2.4, 30, 120)
             end
             S._throwAt = 0
         end
         setStatus(S.steerEnabled and "Minigame: auto-steer aktif" or "Minigame berjalan (steer OFF)")
-        return 0.1
+        return 0.08
     end
 
     if S._phase == "reeling" then
         S._phase = "postMG"
-        local dur = now - S._mgStart
-        S.lastCycle = dur
-        if S.calibrating then
-            table.insert(S.calibMg, dur)
-        end
-        S._resultCheckAt = now + 0.8
-        S._nextThrowAt = now + (tonumber(S.postMinigameDelay) or 1.5)
-        if S.calibrating and #S.calibMg >= 3 then
-            finishCalibration()
-        end
-        return 0.15
+        S.lastCycle = now - S._mgStart
+        S._resultCheckAt = now + 0.4
+        S._nextThrowAt = now + (tonumber(S.postMinigameDelay) or 1.1)
+        return 0.1
     end
 
     -- cek hasil tangkapan dari delta backpack
@@ -556,43 +506,37 @@ local function fishingStep()
     end
 
     if S._phase == "waitingBite" then
-        -- Retry lunak: bila gigitan tak kunjung datang melewati 75% estimasi
-        -- gigitan normal, throw pertama kemungkinan diabaikan game (mis.
-        -- dilempar saat server masih memproses tangkapan sebelumnya).
-        -- Throw ulang sekarang, JANGAN menunggu timeout penuh.
-        -- Retry lunak: bila gigitan tak kunjung datang melewati 140% estimasi
-        -- gigitan normal, throw kemungkinan diabaikan game (mis. dilempar saat
-        -- server masih memproses tangkapan sebelumnya) -> re-equip + throw ulang.
-        -- PENTING: interval HARUS di atas waktu gigitan normal; throw ulang
-        -- sebelum gigitan waktunya tiba me-reset jadwal gigitan server dan
-        -- membuat bot macet selamanya (terbukti di uji: 75% = stall abadi).
-        local softInterval = math.max(10, (S._biteAvg or 20) * 1.4)
+        -- Estimasi gigitan dipelajari otomatis dari siklus berhasil (EMA),
+        -- TANPA tombol kalibrasi. Retry hanya setelah melewati batas aman
+        -- (rata-rata + 3,5 dtk; default 20 dtk sebelum ada sampel) karena
+        -- throw sebelum gigitan tiba me-reset jadwal server (stall abadi).
+        local softInterval = (S._biteSamples and S._biteSamples >= 2)
+            and ((S._biteAvg or 20) + 3.5)
+            or 20
         if now >= S._throwAt + softInterval then
             S._throwFails = S._throwFails + 1
             S._softCount = S._softCount + 1
             local hum2 = ch:FindFirstChildOfClass("Humanoid")
             if hum2 then pcall(function() hum2:UnequipTools() end) end
-            task.wait(0.8)
+            task.wait(0.35)
             ensureRodEquipped()
-            task.wait(0.5)
+            task.wait(0.2)
             setStatus("Throw ulang (soft #" .. S._softCount .. ") — re-equip + throw")
             throwRod()
             S._throwAt = os.clock()
             S._throwDeadline = S._throwAt + (tonumber(S.biteTimeout) or 60)
-            return 0.2
+            return 0.15
         end
         if now >= S._throwDeadline then
-            -- tidak ada gigitan: cast pertama kemungkinan diabaikan game.
-            -- Retry CEPAT (1s) — jangan menunggu lama merasa sudah cast.
             S._throwFails = S._throwFails + 1
             S._phase = "idle"
-            S._nextThrowAt = now + 1.0
+            S._nextThrowAt = now + 0.6
             setStatus("Tidak ada gigitan, throw ulang ...")
-            return 0.2
+            return 0.15
         end
         setStatus(string.format("Menunggu gigitan ... (%.0fs)",
             math.max(0, S._throwDeadline - now)))
-        return 0.3
+        return 0.2
     end
 
     if S.mode ~= "Full" then
@@ -983,31 +927,24 @@ local TabPengaturan = Window:Tab({ Title = "Pengaturan", Icon = "settings" })
 
 S._statusPara = TabMemancing:Paragraph({
     Title = "Status",
-    Desc = "Siap. Nyalakan Auto Fishing atau Kalibrasi Rod.",
+    Desc = "Siap. Mode V2 Fast aktif — nyalakan Auto Fishing.",
 })
 
 -- Memancing ------------------------------------------------------------------
 TabMemancing:Dropdown({
     Title = "Kecepatan Mancing",
-    Desc = "V2/V3 memangkas delay & merapatkan steer. V3 butuh kalibrasi rod.",
+    Desc = "V2 = tercepat (steer prediktif + jeda minimal). V1 = cadangan santai.",
     Values = (function()
         local t = {}
         for _, m in ipairs(FISH_MODES) do t[#t + 1] = m.label end
         return t
     end)(),
-    Value = "V1 Normal",
+    Value = "V2 Fast",
     Callback = function(opt)
         local v = opt
         if type(opt) == "table" then v = opt.Title or opt.Value or opt[1] or tostring(opt) end
         v = tostring(v)
-        local id = "V1"
-        if string.find(v, "V3", 1, true) then id = "V3"
-        elseif string.find(v, "V2", 1, true) then id = "V2" end
-        if id == "V3" and not S.calibDone then
-            setStatus("V3 butuh Kalibrasi Rod dulu (tombol di bawah)")
-            print("[IndoHub] V3 ditolak: kalibrasi rod belum dilakukan")
-            return
-        end
+        local id = (string.find(v, "V2", 1, true) and "V2") or "V1"
         applyFishMode(id)
         setStatus("Mode mancing: " .. id .. " (jeda cast " .. tostring(S.postMinigameDelay) .. "s)")
         print("[IndoHub] fishMode=" .. id)
@@ -1057,22 +994,10 @@ TabMemancing:Toggle({
     end,
 })
 
-TabMemancing:Button({
-    Title = "Kalibrasi Rod",
-    Desc = "Ukur waktu gigitan & minigame rod terpasang (3 siklus, nilai mode saat ini).",
-    Callback = function()
-        if not ensureRodEquipped() then
-            setStatus("Rod tidak ditemukan untuk kalibrasi")
-            return
-        end
-        startCalibration()
-    end,
-})
-
 local okSlider, sliderDelay = pcall(function()
     return TabMemancing:Slider({
         Title = "Delay Cast Setelah Minigame",
-        Desc = "Jeda sebelum throw ulang (detik). Mode V1/V2/V3 menyetel ulang nilai ini.",
+        Desc = "Jeda sebelum throw ulang (detik). Mode V1/V2 menyetel ulang nilai ini.",
         Step = 0.1,
         Value = { Min = 0, Max = 10, Default = S.postMinigameDelay },
         Callback = function(v)
