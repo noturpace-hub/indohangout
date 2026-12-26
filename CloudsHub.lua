@@ -250,18 +250,19 @@ pcall(function() vim = game:GetService("VirtualInputManager") end)
 
 local function setHold(on)
     if S._held == on then return true end
+    -- VIM SendKeyEvent dulu: mengirim InputBegan/InputEnded asli ke
+    -- UserInputService game, jauh lebih konsisten daripada key_press/key_release
+    -- executor yang kadang tidak terdaftar (terbukti: 49/108 sampel held=true
+    -- tapi white bar diam). Executor dipakai hanya sebagai fallback.
     local ok = false
-    local kp, kr = genv.key_press, genv.key_release
-    if type(kp) == "function" and type(kr) == "function" then
-        if on then ok = pcall(kp, Enum.KeyCode.Space) else ok = pcall(kr, Enum.KeyCode.Space) end
-    end
-    if not ok and vim then
+    if vim then
         ok = pcall(function() vim:SendKeyEvent(on, Enum.KeyCode.Space, false, game) end)
     end
     if not ok then
-        ok = pcall(function()
-            if on then mouse1press() else mouse1release() end
-        end)
+        local kp, kr = genv.key_press, genv.key_release
+        if type(kp) == "function" and type(kr) == "function" then
+            if on then ok = pcall(kp, Enum.KeyCode.Space) else ok = pcall(kr, Enum.KeyCode.Space) end
+        end
     end
     if ok then S._held = on end
     return ok
@@ -404,6 +405,7 @@ local function getBars()
 end
 
 local steerLast = 0
+local lastMoveSeen = 0
 addConn(RunService.Heartbeat:Connect(function()
     if not S._alive then return end
     local now = os.clock()
@@ -414,6 +416,7 @@ addConn(RunService.Heartbeat:Connect(function()
         releaseHold()
         S._whiteLast = nil
         S._whiteVel = 0
+        lastMoveSeen = 0
         return
     end
 
@@ -429,6 +432,18 @@ addConn(RunService.Heartbeat:Connect(function()
     end
     S._whiteLast = wc
     S._whiteT = now
+
+    -- Watchdog: kalau S._held=true tapi bar diam >0,45s (bukan di ujung rentang),
+    -- status input klien desinkron dari game -> paksa lepas sekali agar
+    -- InputBegan/Ended sinkron lagi di frame berikutnya.
+    if S._held and math.abs(S._whiteVel) > 0.03 and
+        not (wc <= 0.02 or wc >= 0.98) then
+        lastMoveSeen = now
+    elseif S._held and lastMoveSeen > 0 and (now - lastMoveSeen) > 0.45 then
+        S._held = false
+        pcall(function() vim:SendKeyEvent(false, Enum.KeyCode.Space, false, game) end)
+        lastMoveSeen = now
+    end
 
     local d = centerOf(red) - wc
     if S.fishMode == "V2" then
